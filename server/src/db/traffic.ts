@@ -4,6 +4,7 @@
  * 安全改进：批量操作使用事务隔离级别配置
  */
 
+import { toDateOnly } from '../lib/date-only.js'
 import { prisma } from './prisma.js'
 import { applyTrafficMultiplier } from '../lib/traffic-multiplier.js'
 import { calculateInstanceTrafficStatus } from '../services/traffic-utils.js'
@@ -122,8 +123,8 @@ export async function upsertDailyTraffic(
     rxIncrement: bigint,
     txIncrement: bigint
 ) {
-    // 标准化日期为当天 00:00:00
-    const normalizedDate = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+    // 标准化日期为当天 00:00（UTC 表示，见 lib/date-only.ts 的说明）
+    const normalizedDate = toDateOnly(date)
 
     const existing = await prisma.dailyTraffic.findUnique({
         where: {
@@ -164,7 +165,7 @@ export async function bulkUpsertDailyTraffic(
     // 标准化日期并分组（按 instanceId + date）
     const normalizedUpdates = updates.map(u => ({
         instanceId: u.instanceId,
-        date: new Date(u.date.getFullYear(), u.date.getMonth(), u.date.getDate()),
+        date: toDateOnly(u.date),
         rxIncrement: u.rxIncrement,
         txIncrement: u.txIncrement
     }))

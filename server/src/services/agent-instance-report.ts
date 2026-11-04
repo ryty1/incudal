@@ -7,6 +7,7 @@
  * - 流量写入沿用实例级分布式锁，避免和旧定时采集重复记账。
  */
 
+import { toDateOnly } from '../lib/date-only.js'
 import pLimit from 'p-limit'
 import type { InstanceStatus } from '@prisma/client'
 import { prisma } from '../db/prisma.js'
@@ -191,7 +192,7 @@ async function applyReportedTrafficCounters(
 
   const lockKey = `traffic:instance:${instance.id}`
   const lockResult = await withLock(lockKey, async () => {
-    const normalizedDate = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    const normalizedDate = toDateOnly(now)
 
     return prisma.$transaction(async (tx) => {
       const currentInstance = await tx.instance.findUnique({

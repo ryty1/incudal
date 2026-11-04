@@ -1,3 +1,4 @@
+import { toDateOnly } from '../lib/date-only.js'
 import { prisma } from '../db/prisma.js'
 import { getTrafficCounters, type NetworkCounters } from '../lib/incus/incus-traffic.js'
 import { getIncusClientFromPool } from '../lib/incus/incus-pool.js'
@@ -40,7 +41,7 @@ async function applyTrafficCounters(
   counters: { rxBytes: bigint; txBytes: bigint }
 ): Promise<{ totalDelta: bigint; currentUsage: bigint }> {
   const now = new Date()
-  const normalizedDate = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const normalizedDate = toDateOnly(now)
 
   return prisma.$transaction(async (tx) => {
     const instance = await tx.instance.findUnique({
