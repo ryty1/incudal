@@ -12,7 +12,7 @@ import { schedule } from 'node-cron'
 import pLimit from 'p-limit'
 import { IncusClient } from '../lib/incus/incus-client.js'
 import { getIncusClientFromPool, updateClientResponseTime, recordClientError, getPoolStatus } from '../lib/incus/incus-pool.js'
-import { applyThrottle, isThrottled, restoreBandwidth } from '../lib/incus/incus-traffic.js'
+import { applyThrottle, isThrottled, restoreBandwidth, getTrafficCountersBulk, getThrottledMapBulk, type NetworkCounters } from '../lib/incus/incus-traffic.js'
 import * as trafficDb from '../db/traffic.js'
 import { sendTrafficWarningNotification, sendTrafficThrottledNotification } from './traffic-notifier.js'
 import { collectTrafficForInstanceWithClient } from './instance-traffic-collector.js'
@@ -91,14 +91,16 @@ async function collectInstanceTraffic(
         userId: number
         monthlyTrafficUsed: bigint
     },
-    client: IncusClient
+    client: IncusClient,
+    counters?: NetworkCounters
 ): Promise<TrafficDelta | null> {
     const result = await collectTrafficForInstanceWithClient({
         instanceId: instance.id,
         userId: instance.userId,
         incusId: instance.incusId,
         client,
-        currentUsage: instance.monthlyTrafficUsed
+        currentUsage: instance.monthlyTrafficUsed,
+        counters
     }, {
         waitTimeoutMs: 200,
         retryIntervalMs: 50,
@@ -121,7 +123,8 @@ async function collectInstanceTraffic(
  */
 async function checkAndThrottle(
     instance: RunningTrafficInstance,
-    client: IncusClient
+    client: IncusClient,
+    remoteThrottledHint?: boolean
 ): Promise<void> {
     const userQuota = instance.user.quota
     if (!userQuota) return
@@ -135,7 +138,7 @@ async function checkAndThrottle(
     const instanceOverLimit = isOverLimit(instance.monthlyTrafficUsed, instanceLimit)
 
     if (userOverLimit || instanceOverLimit) {
-        const remoteThrottled = await isThrottled(client, instance.incusId)
+        const remoteThrottled = remoteThrottledHint ?? await isThrottled(client, instance.incusId)
 
         if (instance.trafficStatus !== 'LIMITED' || !remoteThrottled) {
             const wasMarkedLimited = instance.trafficStatus === 'LIMITED'
@@ -178,7 +181,8 @@ async function checkAndThrottle(
  */
 async function checkAndRestore(
     instance: RunningTrafficInstance,
-    client: IncusClient
+    client: IncusClient,
+    remoteThrottledHint?: boolean
 ): Promise<void> {
     const userQuota = instance.user.quota
     if (!userQuota) return
@@ -191,7 +195,7 @@ async function checkAndRestore(
     const desiredUserStatus = calculateUserTrafficStatus(userQuota.monthlyTrafficUsed, userEffectiveLimit)
 
     if (userUnderLimit && instanceUnderLimit) {
-        const remoteThrottled = await isThrottled(client, instance.incusId)
+        const remoteThrottled = remoteThrottledHint ?? await isThrottled(client, instance.incusId)
         if (instance.trafficStatus !== 'LIMITED' && !remoteThrottled) {
             if (userQuota.trafficStatus !== desiredUserStatus) {
                 await trafficDb.updateUserTrafficStatus(instance.userId, desiredUserStatus)
@@ -228,7 +232,10 @@ async function checkAndRestore(
     }
 }
 
-async function reconcileTrafficState(instances: RunningTrafficInstance[]): Promise<void> {
+async function reconcileTrafficState(
+    instances: RunningTrafficInstance[],
+    throttleHints?: Map<number, Map<string, boolean>>
+): Promise<void> {
     if (instances.length === 0) {
         return
     }
@@ -242,27 +249,43 @@ async function reconcileTrafficState(instances: RunningTrafficInstance[]): Promi
         instancesByHost.set(instance.host.id, hostInstances)
     }
 
-    for (const [hostId, hostInstances] of instancesByHost) {
-        const host = hostInstances[0].host
-        const client = await getHostClient({
-            id: hostId,
-            url: host.url,
-            certPath: host.certPath,
-            keyPath: host.keyPath
-        })
-
-        if (!client) continue
-
-        const hostLimit = pLimit(CONCURRENCY_PER_HOST)
-        await Promise.all(
-            hostInstances.map(instance =>
-                hostLimit(async () => {
-                    await checkAndThrottle(instance, client)
-                    await checkAndRestore(instance, client)
+    const hostLimit = pLimit(HOST_CONCURRENCY)
+    await Promise.all(
+        Array.from(instancesByHost.entries()).map(([hostId, hostInstances]) =>
+            hostLimit(async () => {
+                const host = hostInstances[0].host
+                const client = await getHostClient({
+                    id: hostId,
+                    url: host.url,
+                    certPath: host.certPath,
+                    keyPath: host.keyPath
                 })
-            )
+
+                if (!client) return
+
+                // 优先复用采集阶段同一次 recursion=2 拿到的限速状态
+                let throttledMap: Map<string, boolean> | null = throttleHints?.get(hostId) ?? null
+                if (!throttledMap) {
+                    try {
+                        throttledMap = await getThrottledMapBulk(client)
+                    } catch (error) {
+                        console.warn(`[Traffic] Host ${hostId}: 批量限速状态失败，回退逐台 - ${error instanceof Error ? error.message : error}`)
+                    }
+                }
+
+                const instanceLimit = pLimit(CONCURRENCY_PER_HOST)
+                await Promise.all(
+                    hostInstances.map(instance =>
+                        instanceLimit(async () => {
+                            const remoteThrottled = throttledMap?.get(instance.incusId)
+                            await checkAndThrottle(instance, client, remoteThrottled)
+                            await checkAndRestore(instance, client, remoteThrottled)
+                        })
+                    )
+                )
+            })
         )
-    }
+    )
 }
 
 export async function reconcileTrafficStateForInstanceIds(instanceIds: number[]): Promise<void> {
@@ -326,8 +349,9 @@ export async function runTrafficJob(): Promise<void> {
  * 高可用优化：按宿主机分批处理，控制并发
  */
 async function executeTrafficJob(startTime: number): Promise<void> {
+    const dbStart = Date.now()
     const instances = await trafficDb.getRunningInstancesForTraffic()
-    console.log(`[Traffic] Found ${instances.length} running instances`)
+    console.log(`[Traffic] Found ${instances.length} running instances (query ${Date.now() - dbStart}ms)`)
 
     if (instances.length === 0) return
 
@@ -355,9 +379,11 @@ async function executeTrafficJob(startTime: number): Promise<void> {
 
     // 定义单个宿主机的采集函数
     async function collectHostTraffic(hostId: number, hostInstances: typeof instances): Promise<{
+        hostId: number
         deltas: TrafficDelta[]
         success: number
         error: number
+        throttled: Map<string, boolean> | null
     }> {
         const host = hostInstances[0].host
         const client = await getHostClient({
@@ -368,7 +394,21 @@ async function executeTrafficJob(startTime: number): Promise<void> {
         })
 
         if (!client) {
-            return { deltas: [], success: 0, error: hostInstances.length }
+            return { hostId, deltas: [], success: 0, error: hostInstances.length, throttled: null }
+        }
+
+        // 一次请求拉全宿主机实例的计数器 + 限速状态（代替每台实例一次 /state）
+        let bulkCounters: Map<string, { rxBytes: bigint; txBytes: bigint }> | null = null
+        let bulkThrottled: Map<string, boolean> | null = null
+        const bulkStart = Date.now()
+        try {
+            const bulk = await getTrafficCountersBulk(client)
+            bulkCounters = bulk.counters
+            bulkThrottled = bulk.throttled
+            console.log(`[Traffic] Host ${hostId}: 批量计数 ${bulkCounters.size} 台，用时 ${Date.now() - bulkStart}ms`)
+        } catch (error) {
+            console.warn(`[Traffic] Host ${hostId}: 批量拉取失败，回退逐台请求 - ${error instanceof Error ? error.message : error}`)
+            bulkCounters = null
         }
 
         // 每宿主机使用独立的并发限制
@@ -377,7 +417,7 @@ async function executeTrafficJob(startTime: number): Promise<void> {
         // 并发采集该主机上的所有实例
         const results = await Promise.all(
             hostInstances.map(instance =>
-                hostLimit(() => collectInstanceTraffic(instance, client))
+                hostLimit(() => collectInstanceTraffic(instance, client, bulkCounters?.get(instance.incusId)))
             )
         )
 
@@ -394,7 +434,7 @@ async function executeTrafficJob(startTime: number): Promise<void> {
             }
         }
 
-        return { deltas: hostDeltas, success: hostSuccess, error: hostError }
+        return { hostId, deltas: hostDeltas, success: hostSuccess, error: hostError, throttled: bulkThrottled }
     }
 
     // 并行处理多个宿主机（限制并发数）
@@ -408,11 +448,14 @@ async function executeTrafficJob(startTime: number): Promise<void> {
     )
 
     // 汇总所有宿主机的结果
+    const throttleHints = new Map<number, Map<string, boolean>>()
     for (const result of hostResults) {
         deltas.push(...result.deltas)
         successCount += result.success
         errorCount += result.error
+        if (result.throttled) throttleHints.set(result.hostId, result.throttled)
     }
+    console.log(`[Traffic] 采集+入账完成，用时 ${Date.now() - startTime}ms（${deltas.length} 台有流量变化）`)
 
     // 优化限速检查：检查有流量更新的实例以及当前处于限速状态的实例
     // 在内存中计算更新后的用量，避免重新查询数据库
@@ -488,7 +531,7 @@ async function executeTrafficJob(startTime: number): Promise<void> {
                 }
             })
 
-        await reconcileTrafficState(instancesToCheck)
+        await reconcileTrafficState(instancesToCheck, throttleHints)
     }
 
     const duration = Date.now() - startTime

@@ -1,5 +1,5 @@
 import { prisma } from '../db/prisma.js'
-import { getTrafficCounters } from '../lib/incus/incus-traffic.js'
+import { getTrafficCounters, type NetworkCounters } from '../lib/incus/incus-traffic.js'
 import { getIncusClientFromPool } from '../lib/incus/incus-pool.js'
 import type { IncusClient } from '../lib/incus/incus-client.js'
 import { acquireLock, extendLock, releaseLock } from '../lib/distributed-lock.js'
@@ -20,6 +20,8 @@ interface CollectTrafficWithClientInput {
   incusId: string
   client: IncusClient
   currentUsage?: bigint
+  /** 宿主机批量拉取时预取的计数器；不传则回退到单实例请求 */
+  counters?: NetworkCounters
 }
 
 const DEFAULT_TRAFFIC_LOCK_OPTIONS: LockOptions = {
@@ -156,7 +158,7 @@ export async function collectTrafficForInstanceWithClient(
       })
     }, renewIntervalMs)
 
-    const counters = await getTrafficCounters(client, incusId)
+    const counters = input.counters ?? await getTrafficCounters(client, incusId)
     const result = await applyTrafficCounters(instanceId, userId, counters)
 
     return {
