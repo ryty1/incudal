@@ -644,3 +644,15 @@ agent 升级：心跳发现版本落后会自动拉 /api/agent/binary/<name>，�
 本仓库仅包含自托管生产环境所需的定制修改，遵循原项目的开源许可。
 本修改版未经官方审核，与原项目无隶属关系；生产环境使用前请自行评估风险并做好数据备份。
 ```
+
+---
+
+## 运维补充（生产部署经验）
+
+- `MIGRATION.md` —— 换服务器 / 整站恢复步骤与自检清单
+- `scripts/fix-incus-trust.sh` —— 把面板 mTLS 证书加入节点 Incus 信任，并清理旧 `panel` 证书（解决「节点显示正常但实例创建 403」）
+- `scripts/restore-secrets.sh` —— 解密并恢复 `.env` / `client.crt|key` / 隧道凭据
+- `scripts/backup-secrets.patch` —— 给 `server/templates/backup/backup.sh` 打的补丁：备份时一并加密打包密钥材料
+
+> 背景：原有备份只 `pg_dump` 数据库，恢复后缺 `ENCRYPTION_KEY` 会让 agent 全部 401、Turnstile 失效，
+> 缺 `client.crt` 会让所有节点 403。补丁把这两样连同 `.env` 一起纳入备份（AES-256-CBC 加密）。
