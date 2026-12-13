@@ -95,7 +95,9 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: '/',
-    redirect: { name: 'dashboard' }
+    name: 'portal',
+    component: () => import('@/views/PortalView.vue'),
+    meta: { guest: true, title: '首页' }
   },
   {
     path: '/dashboard',
