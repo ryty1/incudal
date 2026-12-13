@@ -385,6 +385,14 @@ echo "PermitRootLogin yes" >> $SSH_CONFIG
 echo "PasswordAuthentication yes" >> $SSH_CONFIG
 echo "PubkeyAuthentication yes" >> $SSH_CONFIG
 
+# 镜像自带的 cloud-init drop-in 可能写死了 PasswordAuthentication no，
+# sshd 取第一个值，会盖掉本脚本追加的设置，这里直接改写掉
+if [ -f /etc/ssh/sshd_config.d/50-cloud-init.conf ]; then
+  $SED_BIN -i 's/^[[:space:]]*PasswordAuthentication[[:space:]]*no/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/50-cloud-init.conf 2>/dev/null || true
+fi
+mkdir -p /etc/cloud/cloud.cfg.d
+printf 'ssh_pwauth: true\n' > /etc/cloud/cloud.cfg.d/99-enable-pwauth.cfg
+
 ${restartSshCmd}
 
 exit 0
@@ -517,7 +525,9 @@ export function generateContainerConfig(params: IncusConfigParams): IncusConfigR
     .join('\n')
 
   // 2. SSH Config
-  const sshdDropInPath = '/etc/ssh/sshd_config.d/50-incus.conf'
+  // 用 00- 前缀：sshd 对同一关键字只取第一个值，drop-in 按字典序加载，
+  // 镜像自带的 50-cloud-init.conf 会盖掉 50-* 里的设置
+  const sshdDropInPath = '/etc/ssh/sshd_config.d/00-incus.conf'
   const sshdDropInContent = [
     `Port ${sshPort}`,
     'PermitRootLogin yes',
@@ -583,7 +593,8 @@ export function generateContainerConfig(params: IncusConfigParams): IncusConfigR
   const bootcmdList = getBootcmd(osInfo)
   const bootcmdSection = bootcmdList.length > 0 ? `bootcmd:\n${bootcmdList.map(cmd => `  - ${cmd}`).join('\n')}\n` : ''
   const yamlSafePassword = rootPassword.replace(/'/g, "''").replace(/\\/g, '\\\\')
-  const sshPwauth = isAlpine ? 'false' : 'true'
+  // 一律让 cloud-init 也写 yes，避免镜像的 50-cloud-init.conf 落成 PasswordAuthentication no
+  const sshPwauth = 'true'
   const packagesSection = packages.length > 0
     ? `packages:\n${packagesYaml}\n\n`
     : ''
