@@ -467,6 +467,17 @@ export default async function botBridgeRoutes(fastify: FastifyInstance) {
       take: limit,
     })
 
+    // 面板已通过「TGID 绑定」直接推送节点状态（host-alert.ts）时，
+    // 不再把这些事件交给机器人转发，避免同一事件在群里发两条。
+    // 仍然推进 lastId，保证之后关闭直推时不会补发历史事件。
+    const directPush = await getTgBindSettings().catch(() => null)
+    if (directPush?.available) {
+      return {
+        items: [],
+        lastId: rows.length ? rows[rows.length - 1].id : sinceId,
+      }
+    }
+
     // 从日志内容里解析节点名（格式：节点离线：<name>（<location>））
     const parseHostName = (content: string): string => {
       const m = String(content || '').match(/：([^（(]+)/)
